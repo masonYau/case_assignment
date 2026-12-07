@@ -45,7 +45,7 @@ class Settings:
             logging.info(f"HTTP 状态码: {response.status_code}")
             # 3. 提取 Cookie
             cookies = session.cookies.get_dict()
-            logging.info("获取到的 Cookies:", cookies)
+            logging.info(f"获取到的 Cookies: {cookies}")
             # Qlik 的 Session ID 通常叫 'X-Qlik-Session' 或类似名字
             # 只要有了这个 cookies 字典，把它格式化成 WebSocket 需要的 header 字符串即可
             session_id = "; ".join([f"{k}={v}" for k, v in cookies.items()])
@@ -55,6 +55,19 @@ class Settings:
                 "X-Qlik-User": self.X_Qlik_User,
                 "User-Agent": self.User_agent
             }
+            # 生产环境开启了 CSRF 保护：WebSocket URL 需带 qlik-csrf-token
+            try:
+                csrf_resp = session.get(
+                    f"{self.qlik_base_url}/qps/csrftoken",
+                    verify=False,
+                    auth=HttpNtlmAuth(self.username, self.password),
+                    headers={"User-Agent": self.User_agent}
+                )
+                self.CSRF_TOKEN = csrf_resp.headers.get("qlik-csrf-token", "")
+                logging.info(f"CSRF token 状态码: {csrf_resp.status_code}, 是否获取到 token: {bool(self.CSRF_TOKEN)}")
+            except Exception as e:
+                self.CSRF_TOKEN = ""
+                logging.info(f"获取 CSRF token 失败: {e}")
         except Exception as e:
             logging.info(f"登录失败: {e}")
 
@@ -72,6 +85,8 @@ class Settings:
         # }
 
         self.WS_URL = f"wss://{self.HOST}/app/{self.APP_ID}"
+        if getattr(self, "CSRF_TOKEN", ""):
+            self.WS_URL += f"?qlik-csrf-token={self.CSRF_TOKEN}"
 
         # 导出格式配置
         self.EXPORT_FORMAT = "CSV_C"
