@@ -15,7 +15,8 @@ class QlikConnection:
         self.ws = create_connection(
             self.settings.WS_URL,
             sslopt={"cert_reqs": ssl.CERT_NONE},
-            header=self.settings.HEADERS
+            header=self.settings.HEADERS,
+            origin=self.settings.qlik_base_url
         )
 
         # 接收欢迎消息

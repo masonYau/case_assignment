@@ -243,7 +243,7 @@ class CDDTaskAllocator:
                         self.analysts[analyst].history_mgs_reviews[row[mh.IMISId]].append(row[ch.ReviewID])
 
             for customer in customers:
-                if customer in self.tasks:
+                if customer in self.tasks and analyst in self.analysts:
                     self.tasks[customer].history_cm.add(analyst)
 
         last_review = completed_history_close_df.drop_duplicates(subset=[ch.CustomerNumber], keep='last')
@@ -307,7 +307,7 @@ class CDDTaskAllocator:
         reasons['rm_affinity'] = rm_affinity_score
 
         # 2. 容量均衡分 (Capacity)
-        gap = analyst.target_wip - analyst.current_wip
+        gap = analyst.target_wip - (analyst.current_wip + task.effort)
         if gap < 0:
             capacity_score = gap * self.config['capacity_weight'] * self.config['overload_penalty']
         else:
@@ -422,7 +422,9 @@ class CDDTaskAllocator:
     def run_top_n_analyst(self, n=3) -> pd.DataFrame:
         """运行分配算法并返回 DataFrame 格式的结果"""
         # 1. 按 Due Date 排序任务
-        sorted_tasks = sorted(list(self.tasks.values()), key=lambda x: x.init_date)
+        sorted_tasks = sorted(
+            list(self.tasks.values()),
+            key=lambda x: (x.init_date, len(x.history_cm) if len(x.history_cm) else 1e5))
         assignments = list()
         if not sorted_tasks:
             return pd.DataFrame()

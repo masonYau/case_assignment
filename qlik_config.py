@@ -89,4 +89,3 @@ class Settings:
         self.EXPORT_FORMAT = "CSV_C"
         self.EXPORT_PATH = "export.csv"
         self.EXPORT_MODE = "A"  # A=All, P=Possible
-
