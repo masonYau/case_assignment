@@ -255,6 +255,8 @@ class HaseAssignment:
             missing_staff, "business_cm_name"
         ].apply(extract_staff_id)
         case_df["business_team"] = values("business_team").apply(clean_code)
+        # A pre-filled Case manager is a manual assignment by the user and must be kept as is.
+        case_df["pre_assigned"] = case_df["business_cm_name"].ne("")
         case_df["assign_date"] = pd.to_datetime(values("assign_date"), errors="coerce", format="mixed")
         case_df["designated_ocm"] = values("designated_ocm").apply(clean_code)
         case_df["designated_ocm_id"] = case_df["designated_ocm"].apply(extract_staff_id)
@@ -325,6 +327,74 @@ class HaseAssignment:
         cm_df["current_wip"] = cm_df["optimal_wip"] - to_be_assigned
 
         self.cm_df = cm_df
+        self.apply_pre_assignment()
+
+    def resolve_cm_id(self, cm_id: str, cm_name: str) -> str:
+        """Match a manually entered Case manager to the CM roster by staff ID, then by name."""
+        roster_ids = set(self.cm_df["cm_id"])
+        if cm_id in roster_ids:
+            return cm_id
+        name = norm_text(cm_name)
+        if name:
+            bare_names = self.cm_df["cm_name"].apply(lambda value: norm_text(re.sub(r"\[[^\[\]]*\]\s*$", "", value)))
+            for names in (self.cm_df["cm_name"].apply(norm_text), bare_names):
+                matched = self.cm_df.loc[names.eq(name), "cm_id"]
+                if len(matched) == 1:
+                    return matched.iloc[0]
+        return cm_id
+
+    def apply_pre_assignment(self):
+        """Keep manual CMs and count those cases toward each CM's WIP before balancing the rest.
+
+        A customer with any manual row is locked to the first manual CM: the allocator is keyed by
+        customer, so its other blank rows follow the same CM instead of being sent to the algorithm.
+        """
+        case_df = self.case_df
+        if "pre_assigned" not in case_df.columns:
+            case_df["pre_assigned"] = False
+        case_df["manual_cm_id"] = ""
+        manual = case_df["pre_assigned"]
+        case_df.loc[manual, "manual_cm_id"] = [
+            self.resolve_cm_id(row.business_cm_id, row.business_cm_name)
+            for row in case_df.loc[manual].itertuples(index=False)
+        ]
+        self.pre_assigned_cm = (
+            case_df.loc[manual].groupby("customer_id", sort=False)["manual_cm_id"].first().to_dict()
+        )
+        self.pre_assigned_df = case_df[case_df["customer_id"].isin(self.pre_assigned_cm)].copy()
+        if self.pre_assigned_df.empty:
+            return
+        conflicting = case_df.loc[manual].groupby("customer_id")["manual_cm_id"].nunique()
+        conflicting = conflicting[conflicting > 1]
+        if len(conflicting):
+            self.warnings.append(
+                f"{len(conflicting)} customers have different manual CMs on different rows "
+                f"(e.g. {', '.join(conflicting.index[:5])}); manual rows are kept, blank rows follow the first manual CM."
+            )
+            logging.warning(self.warnings[-1])
+        roster_ids = set(self.cm_df["cm_id"])
+        unknown = sorted({cm for cm in self.pre_assigned_cm.values() if cm not in roster_ids})
+        if unknown:
+            names = case_df.loc[manual & case_df["manual_cm_id"].isin(unknown), "business_cm_name"].unique()
+            self.warnings.append(
+                f"Manual Case manager not found in cm_list (kept, but not counted in workload): {list(names)[:10]}"
+            )
+            logging.warning(self.warnings[-1])
+        # The allocator keeps one task per customer, so count one workload per locked customer.
+        load = (
+            self.pre_assigned_df.groupby("customer_id", sort=False)["workload"].last()
+            .groupby(lambda customer: self.pre_assigned_cm[customer]).sum()
+        )
+        self.cm_df["current_wip"] = self.cm_df["current_wip"] + self.cm_df["cm_id"].map(load).fillna(0)
+        logging.info(
+            f"Pre-assigned: {manual.sum()} rows with manual Case manager, "
+            f"{len(self.pre_assigned_df)} rows ({len(self.pre_assigned_cm)} customers) kept out of the algorithm"
+        )
+
+    def algorithm_case_df(self) -> pd.DataFrame:
+        """Cases the algorithm should assign: customers without any manual Case manager."""
+        locked = getattr(self, "pre_assigned_cm", {})
+        return self.case_df[~self.case_df["customer_id"].isin(locked)]
 
     def prepare_history(self) -> pd.DataFrame:
         """Combine HASE history using AMH's CM/date filters, without group keys."""
@@ -447,11 +517,12 @@ class HaseAssignment:
 
     def build_algorithm_task_df(self) -> pd.DataFrame:
         # Planned T0 is the initiation date. CDDTask derives initiation as due - 120.
-        planned_t0 = self.case_df["due_date"].fillna(self.as_of_date)
+        case_df = self.algorithm_case_df()
+        planned_t0 = case_df["due_date"].fillna(self.as_of_date)
         return pd.DataFrame({
-            th.task_id: self.case_df["customer_id"],
+            th.task_id: case_df["customer_id"],
             th.due_date: planned_t0 + pd.Timedelta(days=120),
-            th.effort: self.case_df["workload"],
+            th.effort: case_df["workload"],
             th.market: self.config.get("market", ""),
             th.legal_entity: self.config.get("legal_entity", ""),
         })
@@ -506,11 +577,15 @@ class HaseAssignment:
             analyst = allocator.analysts[row.cm_id]
             analyst.history_segment = {norm_text(code) for code in row.supported_team_codes if norm_text(code)}
             analyst.history_segment_reviews.clear()
-        for row in self.case_df.itertuples(index=False):
+        for row in self.algorithm_case_df().itertuples(index=False):
             allocator.tasks[row.customer_id].segment = norm_text(row.segment)
         self.apply_bbpm_constraint(allocator)
 
-        max_due_date_gap = df_tasks[th.due_date].max() - df_tasks[th.due_date].min()
+        if df_tasks.empty:
+            # Every case was pre-assigned manually; nothing left for the algorithm.
+            max_due_date_gap = pd.Timedelta(0)
+        else:
+            max_due_date_gap = df_tasks[th.due_date].max() - df_tasks[th.due_date].min()
         all_history_segment = set()
         for i, analyst in allocator.analysts.items():
             all_history_segment = all_history_segment.union(analyst.history_segment)
@@ -522,6 +597,8 @@ class HaseAssignment:
                 adjust_due_date_task.add(i)
 
         result = allocator.run_top_n_analyst(n=self.config.get("top_n", 3))
+        if result.empty:
+            result = pd.DataFrame(columns=["Task ID", "Init Date", "Due Date", "Assigned Analyst ID 1", "Score Total 1"])
         result['Init Date'] = result['Init Date'].mask(
             result['Task ID'].isin(adjust_due_date_task), result['Init Date'] - max_due_date_gap
         )
@@ -546,9 +623,25 @@ class HaseAssignment:
                 output = Path(self.config_file).parent / output
             output.parent.mkdir(parents=True, exist_ok=True)
             logging.info(f'writing assign detail file {output}')
-            result.to_excel(output, index=False)
+            self.result_with_pre_assigned(result).to_excel(output, index=False)
             self.export_assignment_workbook()
         return result
+
+    def result_with_pre_assigned(self, result: pd.DataFrame) -> pd.DataFrame:
+        """Detail file: algorithm rows plus one row per manually pre-assigned customer."""
+        result = result.copy()
+        result["Pre-assigned"] = "N"
+        locked = getattr(self, "pre_assigned_cm", {})
+        if not locked:
+            return result
+        names = self.cm_df.set_index("cm_id")["cm_name"].to_dict()
+        manual = pd.DataFrame({
+            "Task ID": list(locked),
+            "Assigned Analyst ID 1": list(locked.values()),
+            "Assigned Analyst Name 1": [names.get(cm, "") for cm in locked.values()],
+            "Pre-assigned": "Y",
+        })
+        return pd.concat([result, manual], ignore_index=True)
 
     def apply_bbpm_constraint(self, allocator):
         """BBPM cases (Team code '-') prefer CMs whose Mass is 'Y' via the existing segment affinity score."""
@@ -609,6 +702,7 @@ class HaseAssignment:
         if missing:
             raise ValueError(f"business_output missing assignment output columns: {missing}")
         results = self.algorithm_result_df.copy()
+        locked = getattr(self, "pre_assigned_cm", {})
         if not results.empty:
             results["customer_id"] = results["Task ID"].apply(lambda value: clean_code(value, strip_zero=True))
             if results["customer_id"].duplicated().any():
@@ -631,9 +725,28 @@ class HaseAssignment:
                 value = chr(65 + remainder) + value
             return value
 
+        manual_column = targets[1]
         patches = {}
         for position, (_, row) in enumerate(source_rows.iterrows()):
             customer = clean_code(row[customer_column], strip_zero=True)
+            excel_row = header + position + 2
+            if clean_code(row[manual_column]) != "" or customer in locked:
+                # Never overwrite a manual Case manager. Blank rows of a locked customer follow its manual CM;
+                # CM Team is filled only when blank and the manual CM is on the roster.
+                cm_id = locked.get(customer, "")
+                if cm_id not in cms:
+                    continue
+                cells = {}
+                if clean_code(row[targets[0]]) == "":
+                    cells[targets[0]] = cms[cm_id]["team"]
+                if clean_code(row[manual_column]) == "":
+                    cells.update({manual_column: label(cm_id), "CM 1": label(cm_id), "CM 2": "", "CM 3": ""})
+                if cells:
+                    patches[excel_row] = {
+                        f"{column_letter(source_rows.columns.get_loc(name) + 1)}{excel_row}": value
+                        for name, value in cells.items()
+                    }
+                continue
             if customer not in by_customer:
                 continue
             result = by_customer[customer]
@@ -642,7 +755,6 @@ class HaseAssignment:
                 continue
             labels = [label(cm_id) for cm_id in ids]
             values = [cms[ids[0]]["team"], labels[0], *labels]
-            excel_row = header + position + 2
             patches[excel_row] = {
                 f"{column_letter(source_rows.columns.get_loc(name) + 1)}{excel_row}": value
                 for name, value in zip(targets, values)
